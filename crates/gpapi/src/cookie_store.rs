@@ -53,10 +53,13 @@ pub fn cookie_path(custom: Option<&str>) -> PathBuf {
   PathBuf::from(home).join(".config/gpclient/cookie.json")
 }
 
-pub fn load(path: &Path, server: &str, host_id: &str) -> Option<StoredCookie> {
+pub fn load(path: &Path, server: &str, host_id: &str, requested_user: Option<&str>) -> Option<StoredCookie> {
   let bytes = fs::read(path).ok()?;
   let stored: StoredCookie = serde_json::from_slice(&bytes).ok()?;
   if stored.version != STORE_VERSION || stored.server != server || stored.host_id != host_id {
+    return None;
+  }
+  if requested_user.is_some_and(|user| user != stored.auth_cookie.username()) {
     return None;
   }
   Some(stored)
@@ -160,22 +163,33 @@ mod tests {
       assert_eq!(mode, 0o600, "cookie file must be mode 0600, got {:o}", mode);
     }
 
-    let loaded = load(&path, "vpn.example.com", "host-1").unwrap();
+    let loaded = load(&path, "vpn.example.com", "host-1", None).unwrap();
     assert_eq!(loaded.username, "alice");
     assert_eq!(loaded.host_id, "host-1");
     assert_eq!(loaded.last_gateway, "gw1.example.com");
     assert_eq!(loaded.auth_cookie.user_auth_cookie(), "user-auth");
 
     assert!(
-      load(&path, "other.example.com", "host-1").is_none(),
+      load(&path, "other.example.com", "host-1", None).is_none(),
       "must reject mismatched server"
     );
     assert!(
-      load(&path, "vpn.example.com", "host-2").is_none(),
+      load(&path, "vpn.example.com", "host-2", None).is_none(),
       "must reject mismatched host id"
     );
     clear(&path);
     assert!(!path.exists());
+  }
+
+  #[test]
+  fn matches_explicit_user_against_cached_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cookie.json");
+    let stored = sample();
+    save(&path, &stored).unwrap();
+
+    assert!(load(&path, &stored.server, &stored.host_id, Some("bob")).is_none());
+    assert!(load(&path, &stored.server, &stored.host_id, Some("alice")).is_some());
   }
 
   #[test]
@@ -185,6 +199,6 @@ mod tests {
     let mut s = sample();
     s.version = STORE_VERSION + 1;
     save(&path, &s).unwrap();
-    assert!(load(&path, "vpn.example.com", "host-1").is_none());
+    assert!(load(&path, "vpn.example.com", "host-1", None).is_none());
   }
 }

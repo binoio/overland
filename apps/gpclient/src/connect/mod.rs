@@ -149,8 +149,8 @@ impl<'a> ConnectHandler<'a> {
     }
 
     if !self.args.cookie_on_stdin {
-      if let Some(()) = self.try_cached_cookie(server).await {
-        return Ok(());
+      if let Some(result) = self.try_cached_cookie(server).await {
+        return result;
       }
     }
 

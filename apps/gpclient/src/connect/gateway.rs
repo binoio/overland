@@ -29,6 +29,14 @@ use crate::{
 
 use super::{ConnectHandler, args::cookie_cache_path};
 
+/// A failed request says nothing about whether a cached cookie is still valid.
+pub(super) fn is_network_error(error: &anyhow::Error) -> bool {
+  matches!(
+    error.downcast_ref::<gpapi::error::PortalError>(),
+    Some(gpapi::error::PortalError::NetworkError(_))
+  )
+}
+
 const OPENCONNECT_INTERRUPTED_EXIT_CODE: i32 = -4;
 
 struct GatewayLoginSession {
@@ -77,10 +85,10 @@ impl GatewayConnectError {
 }
 
 impl ConnectHandler<'_> {
-  pub(super) async fn try_cached_cookie(&self, server: &str) -> Option<()> {
+  pub(super) async fn try_cached_cookie(&self, server: &str) -> Option<anyhow::Result<()>> {
     let path = cookie_cache_path(self.args)?;
     let host_id = self.os_profile.borrow().host_identity().host_id().to_string();
-    let stored = cookie_store::load(&path, server, &host_id)?;
+    let stored = cookie_store::load(&path, server, &host_id, self.args.user.as_deref())?;
 
     if !stored.auth_cookie.can_authenticate_gateway() {
       warn!(
@@ -103,6 +111,11 @@ impl ConnectHandler<'_> {
     let login_session = match self.login_gateway(&stored.last_gateway, &cred, &gp_params, None).await {
       Ok(session) => session,
       Err(err) => {
+        // A failed request does not establish that the cookie was rejected.
+        if is_network_error(&err) {
+          warn!("Cached gateway authentication request failed: {}", err);
+          return Some(Err(err));
+        }
         warn!(
           "Cached portal cookie rejected by gateway {}: {}. Clearing cache and falling back to portal auth.",
           stored.last_gateway, err
@@ -122,7 +135,7 @@ impl ConnectHandler<'_> {
       )
       .await
     {
-      Ok(()) => Some(()),
+      Ok(()) => Some(Ok(())),
       Err(err) => {
         warn!("Gateway connect failed after cached-cookie login: {}", err.as_error());
         None
