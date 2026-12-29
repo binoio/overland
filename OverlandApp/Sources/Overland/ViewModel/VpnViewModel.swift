@@ -100,6 +100,8 @@ public final class VpnViewModel: ObservableObject {
     @Published public var resolvedVpncScriptPath: String?
     /// True while a full macOS network reset is running.
     @Published public var isResettingNetwork: Bool = false
+    /// True while an automatic reconnect cycle is active or waiting to retry.
+    @Published public var isAutoReconnecting: Bool = false
 
     public var gateways: [Gateway] {
         get { profile.knownGateways }
@@ -113,11 +115,21 @@ public final class VpnViewModel: ObservableObject {
     private let liveBridge: GpclientBridgeService
     private let storage: VpnViewModelStorage
     private let statsReader: InterfaceStatsReader
+    private let heartbeatMonitor: HeartbeatMonitor
+    private let reachability: any NetworkReachabilityMonitoring
+    private let reconnectPolicy: ReconnectPolicy
     private var metricsTimer: Timer?
     private var eventTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var callbackObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var baselineCounters: InterfaceStatsReader.Counters?
+    private var activeConnectedDetails: ConnectedDetails?
+    private var userRequestedDisconnect = false
+    private var isTearingDownForReconnect = false
+    private var isWaitingForReconnectRetry = false
+    private var reconnectAttemptsUsed = 0
 
     private let profileDefaultsKey = "Overland.ConnectionProfile"
     private let useMockKey = "Overland.UseMockBridge"
@@ -134,12 +146,18 @@ public final class VpnViewModel: ObservableObject {
         statsReader: InterfaceStatsReader = InterfaceStatsReader(),
         mockBridge: MockBridgeService = MockBridgeService(),
         liveBridge: GpclientBridgeService? = nil,
-        helperManager: HelperManager = HelperManager()
+        helperManager: HelperManager = HelperManager(),
+        heartbeatMonitor: HeartbeatMonitor = HeartbeatMonitor(),
+        reachability: any NetworkReachabilityMonitoring = SystemNetworkReachability(),
+        reconnectPolicy: ReconnectPolicy = .default
     ) {
         self.storage = storage
         self.statsReader = statsReader
         self.mockBridge = mockBridge
         self.helperManager = helperManager
+        self.heartbeatMonitor = heartbeatMonitor
+        self.reachability = reachability
+        self.reconnectPolicy = reconnectPolicy
 
         let defaults = storage.defaults
         let storedMock = defaults.object(forKey: useMockKey) as? Bool ?? false
@@ -211,9 +229,18 @@ public final class VpnViewModel: ObservableObject {
 
     isolated deinit {
         eventTask?.cancel()
+        reconnectTask?.cancel()
         metricsTimer?.invalidate()
+        let monitor = heartbeatMonitor
+        Task { await monitor.stop() }
         if let callbackObserver {
             NotificationCenter.default.removeObserver(callbackObserver)
+        }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 
@@ -261,6 +288,9 @@ public final class VpnViewModel: ObservableObject {
 
     /// Forget the configured connection and return to first-run setup.
     public func resetProfile() {
+        userRequestedDisconnect = true
+        cancelAutoReconnect(clearStatus: false)
+        stopHeartbeat()
         if !profile.username.isEmpty {
             try? storage.deletePassword(profile.username)
         }
@@ -336,35 +366,71 @@ public final class VpnViewModel: ObservableObject {
             manualAuthURL = nil
             signInURL = nil
             connectPhase = nil
+            activeConnectedDetails = details
+            cancelAutoReconnect(clearStatus: false)
             if !wasConnected {
                 startMetricsTimer(interface: details.interfaceName, connectedAt: details.connectedAt)
+                startHeartbeatIfEnabled(details: details)
             }
         case .disconnected:
             stopMetricsTimer()
+            stopHeartbeat()
+            activeConnectedDetails = nil
             metrics = SessionMetrics()
             manualAuthURL = nil
             signInURL = nil
             connectPhase = nil
+            if isTearingDownForReconnect {
+                break
+            }
+            if wasConnected && !userRequestedDisconnect && profile.autoReconnect && !profile.portal.isEmpty {
+                scheduleAutoReconnect(reason: "VPN tunnel disconnected unexpectedly")
+            } else if isAutoReconnecting && !isWaitingForReconnectRetry {
+                cancelAutoReconnect(clearStatus: false)
+            }
         case .failed(let msg):
             stopMetricsTimer()
+            stopHeartbeat()
+            activeConnectedDetails = nil
             metrics = SessionMetrics()
             statusMessage = msg
-            failure = ConnectionFailure.classify(msg)
+            let classified = ConnectionFailure.classify(msg)
+            failure = classified
             manualAuthURL = nil
             signInURL = nil
             connectPhase = nil
+            if isTearingDownForReconnect {
+                break
+            }
+            if userRequestedDisconnect || !profile.autoReconnect || profile.portal.isEmpty {
+                cancelAutoReconnect(clearStatus: false)
+            } else if wasConnected {
+                if ReconnectPolicy.shouldStopRetrying(for: classified) {
+                    appendLog(LogEntry(level: .info, message: "Auto-reconnect skipped: \(classified.title)"))
+                    cancelAutoReconnect(clearStatus: false)
+                } else {
+                    scheduleAutoReconnect(reason: classified.title)
+                }
+            } else if isAutoReconnecting && !isWaitingForReconnectRetry {
+                if ReconnectPolicy.shouldStopRetrying(for: classified) {
+                    appendLog(LogEntry(level: .info, message: "Auto-reconnect stopped: \(classified.title)"))
+                    cancelAutoReconnect(clearStatus: false)
+                } else {
+                    scheduleAutoReconnect(reason: classified.title)
+                }
+            }
         case .connecting:
             failure = nil
             if connectPhase == nil { connectPhase = .signIn }
         case .disconnecting:
-            break
+            stopHeartbeat()
         }
     }
 
     // MARK: - Actions
 
     public func toggleConnection() {
-        if state.isConnected || state.isConnecting {
+        if state.isConnected || state.isConnecting || isAutoReconnecting {
             disconnect()
         } else {
             connect()
@@ -372,8 +438,16 @@ public final class VpnViewModel: ObservableObject {
     }
 
     public func connect() {
+        userRequestedDisconnect = false
+        cancelAutoReconnect(clearStatus: false)
+        performConnect(isAutoReconnect: false)
+    }
+
+    private func performConnect(isAutoReconnect: Bool) {
         guard !state.isBusy else { return }
-        statusMessage = nil
+        if !isAutoReconnect {
+            statusMessage = nil
+        }
         failure = nil
         if profile.enableHIP && profile.rotateHIPValues {
             profile.hipRotationIndex += 1
@@ -396,23 +470,47 @@ public final class VpnViewModel: ObservableObject {
                 do {
                     try await self.bridge.connect(profile: profile, password: password)
                 } catch {
-                    self.statusMessage = error.localizedDescription
-                    self.appendLog(LogEntry(level: .error, message: "Connection error: \(error.localizedDescription)"))
-                    if !self.state.isConnected {
-                        self.updateState(.failed(message: error.localizedDescription))
-                    }
+                    self.handleConnectError(error, isAutoReconnect: isAutoReconnect)
                 }
             } catch {
-                self.statusMessage = error.localizedDescription
-                self.appendLog(LogEntry(level: .error, message: "Connection error: \(error.localizedDescription)"))
-                if !self.state.isConnected {
-                    self.updateState(.failed(message: error.localizedDescription))
-                }
+                self.handleConnectError(error, isAutoReconnect: isAutoReconnect)
             }
         }
     }
 
+    private func handleConnectError(_ error: Error, isAutoReconnect: Bool) {
+        if isAutoReconnect, let bridgeError = error as? BridgeError {
+            switch bridgeError {
+            case .authFailed, .privilegeDenied, .invalidCertificate, .portalMissing,
+                 .gpclientNotFound, .gpauthNotFound, .vpncScriptNotFound:
+                appendLog(LogEntry(level: .info, message: "Auto-reconnect stopped: \(bridgeError.localizedDescription)"))
+                cancelAutoReconnect(clearStatus: false)
+            case .alreadyBusy, .tunnelFailed:
+                break
+            }
+        }
+        self.statusMessage = error.localizedDescription
+        self.appendLog(LogEntry(level: .error, message: "Connection error: \(error.localizedDescription)"))
+        if case .failed = self.state {
+            return
+        }
+        if !self.state.isConnected {
+            self.updateState(.failed(message: error.localizedDescription))
+        }
+    }
+
     public func disconnect() {
+        userRequestedDisconnect = true
+        let wasWaitingToReconnect = isAutoReconnecting && !state.isConnected && !state.isConnecting
+        cancelAutoReconnect(clearStatus: wasWaitingToReconnect)
+        stopHeartbeat()
+        if wasWaitingToReconnect {
+            appendLog(LogEntry(level: .info, message: "Auto-reconnect cancelled"))
+            if case .failed = state {
+                state = .disconnected
+            }
+            return
+        }
         Task {
             do {
                 try await self.bridge.disconnect()
@@ -582,6 +680,9 @@ public final class VpnViewModel: ObservableObject {
 
         appendLog(LogEntry(level: .info, message: "Resetting macOS network settings…"))
         statusMessage = "Resetting network settings…"
+        userRequestedDisconnect = true
+        cancelAutoReconnect(clearStatus: false)
+        stopHeartbeat()
 
         if hasActiveSession || state == .disconnecting {
             await disconnectAndWait(timeout: 3)
@@ -627,6 +728,17 @@ public final class VpnViewModel: ObservableObject {
     }
 
     private func observeSystemWake() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.heartbeatMonitor.pause()
+            }
+        }
+
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -642,9 +754,145 @@ public final class VpnViewModel: ObservableObject {
                     if let st, !st.running, self.hasActiveSession {
                         self.appendLog(LogEntry(level: .warn, message: "VPN tunnel exited during sleep; updating state to disconnected"))
                         self.updateState(.disconnected)
+                        return
                     }
                 }
+                if self.state.isConnected && self.profile.heartbeatEnabled {
+                    await self.heartbeatMonitor.resume(after: 3)
+                }
             }
+        }
+    }
+
+    // MARK: - Heartbeat & Auto-Reconnect
+
+    /// Apply changes to heartbeat settings immediately if a session is active.
+    public func reconfigureHeartbeatIfConnected() {
+        guard case .connected(let details) = state else {
+            stopHeartbeat()
+            return
+        }
+        if profile.heartbeatEnabled {
+            startHeartbeatIfEnabled(details: details)
+        } else {
+            stopHeartbeat()
+        }
+    }
+
+    private func startHeartbeatIfEnabled(details: ConnectedDetails) {
+        guard profile.heartbeatEnabled else {
+            stopHeartbeat()
+            return
+        }
+        let fallback = details.gatewayServer.isEmpty ? details.portal : details.gatewayServer
+        guard let target = HeartbeatTarget.parse(profile.heartbeatTarget, fallbackHost: fallback) else {
+            appendLog(LogEntry(level: .warn, message: "Heartbeat enabled, but no valid target host could be resolved"))
+            return
+        }
+        let interval = TimeInterval(profile.heartbeatInterval)
+        let iface = details.interfaceName
+        appendLog(LogEntry(level: .info, message: "Starting keep-alive heartbeat to \(target) every \(max(15, profile.heartbeatInterval))s"))
+        let monitor = heartbeatMonitor
+        let onEvent: @Sendable (HeartbeatEvent) -> Void = { [weak self] event in
+            Task { @MainActor in
+                self?.handleHeartbeatEvent(event)
+            }
+        }
+        Task {
+            await monitor.start(target: target, interfaceName: iface, interval: interval, onEvent: onEvent)
+        }
+    }
+
+    private func stopHeartbeat() {
+        let monitor = heartbeatMonitor
+        Task { await monitor.stop() }
+    }
+
+    private func handleHeartbeatEvent(_ event: HeartbeatEvent) {
+        switch event {
+        case .probeSucceeded(let target):
+            appendLog(LogEntry(level: .debug, message: "Heartbeat OK (\(target))"))
+        case .probeFailed(let target, let count):
+            appendLog(LogEntry(level: .warn, message: "Heartbeat probe to \(target) failed (\(count))"))
+        case .interfaceMissing(let iface):
+            appendLog(LogEntry(level: .warn, message: "Tunnel interface \(iface) is no longer active"))
+        case .connectionLost(let reason):
+            appendLog(LogEntry(level: .warn, message: "Heartbeat detected dropped tunnel: \(reason)"))
+            guard state.isConnected, !userRequestedDisconnect else { return }
+            if profile.autoReconnect, !profile.portal.isEmpty {
+                Task { @MainActor in
+                    await self.tearDownAndReconnect(reason: reason)
+                }
+            }
+        }
+    }
+
+    private func tearDownAndReconnect(reason: String) async {
+        guard !userRequestedDisconnect, !isTearingDownForReconnect else { return }
+        isTearingDownForReconnect = true
+        stopHeartbeat()
+        appendLog(LogEntry(level: .info, message: "Tearing down unresponsive tunnel before auto-reconnect…"))
+        try? await bridge.disconnect()
+        let deadline = Date().addingTimeInterval(5)
+        while !state.isDisconnected, Date() < deadline {
+            if case .failed = state { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        isTearingDownForReconnect = false
+        guard !userRequestedDisconnect, profile.autoReconnect, !profile.portal.isEmpty else { return }
+        scheduleAutoReconnect(reason: reason)
+    }
+
+    private func scheduleAutoReconnect(reason: String) {
+        guard !userRequestedDisconnect, profile.autoReconnect, !profile.portal.isEmpty else {
+            cancelAutoReconnect(clearStatus: false)
+            return
+        }
+        let nextAttempt = reconnectAttemptsUsed + 1
+        guard let delay = reconnectPolicy.delay(forAttempt: nextAttempt) else {
+            appendLog(LogEntry(level: .warn, message: "Auto-reconnect stopped after \(reconnectPolicy.maxAttempts) failed attempt(s)"))
+            cancelAutoReconnect(clearStatus: false)
+            return
+        }
+
+        reconnectAttemptsUsed = nextAttempt
+        isAutoReconnecting = true
+        isWaitingForReconnectRetry = true
+        reconnectTask?.cancel()
+
+        let maxAttempts = reconnectPolicy.maxAttempts
+        let delayText = delay >= 1 ? "\(Int(delay.rounded()))s" : String(format: "%.1fs", delay)
+        appendLog(LogEntry(level: .info, message: "Auto-reconnect attempt \(nextAttempt)/\(maxAttempts) scheduled in \(delayText) (\(reason))"))
+        statusMessage = "Reconnecting in \(delayText) (attempt \(nextAttempt)/\(maxAttempts))…"
+
+        let reachability = self.reachability
+        reconnectTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled, !self.userRequestedDisconnect, self.profile.autoReconnect else { return }
+
+            if !(await reachability.isReachable) {
+                self.appendLog(LogEntry(level: .info, message: "Waiting for network connectivity before reconnecting…"))
+                self.statusMessage = "Waiting for network before reconnecting…"
+                let ok = await reachability.waitUntilReachable()
+                guard ok, !Task.isCancelled, !self.userRequestedDisconnect, self.profile.autoReconnect else { return }
+            }
+
+            self.isWaitingForReconnectRetry = false
+            self.appendLog(LogEntry(level: .info, message: "Attempting auto-reconnect (\(nextAttempt)/\(maxAttempts))…"))
+            self.performConnect(isAutoReconnect: true)
+        }
+    }
+
+    private func cancelAutoReconnect(clearStatus: Bool) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isAutoReconnecting = false
+        isWaitingForReconnectRetry = false
+        reconnectAttemptsUsed = 0
+        if clearStatus {
+            statusMessage = nil
         }
     }
 

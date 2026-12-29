@@ -146,6 +146,35 @@ public struct SettingsView: View {
                 }
             }
 
+            Section("Auto-Reconnect & Keep-Alive") {
+                Toggle("Auto-reconnect when connection drops", isOn: $viewModel.profile.autoReconnect)
+                Text("Detects unexpected tunnel drops, wake-from-sleep disconnects, or failed heartbeats and reconnects once the network is available. Reuses your configured sign-in method; if authentication fails or is cancelled, reconnect stops.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Toggle("Send periodic keep-alive heartbeat", isOn: $viewModel.profile.heartbeatEnabled)
+                if viewModel.profile.heartbeatEnabled {
+                    LabeledContent("Heartbeat interval (s)") {
+                        TextField("60", value: $viewModel.profile.heartbeatInterval, format: .number)
+                            .frame(width: 80)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .padding(.leading, 16)
+
+                    LabeledContent("Heartbeat target") {
+                        TextField("gateway:443 (default)", text: $viewModel.profile.heartbeatTarget)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 220)
+                    }
+                    .padding(.leading, 16)
+
+                    Text("Sends a lightweight TCP probe at this interval (minimum 15s) to keep the connection active and detect silent drops. Leave target blank to probe the connected gateway, or enter an internal host[:port] for split-tunnel VPNs.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 16)
+                }
+            }
+
             Section("Troubleshooting") {
                 HStack {
                     Button("Reset Network Settings…", role: .destructive) {
@@ -181,6 +210,19 @@ public struct SettingsView: View {
         .onChange(of: viewModel.profile.mtu) { viewModel.saveProfile() }
         .onChange(of: viewModel.profile.forceDPD) { viewModel.saveProfile() }
         .onChange(of: viewModel.profile.reconnectTimeout) { viewModel.saveProfile() }
+        .onChange(of: viewModel.profile.autoReconnect) { viewModel.saveProfile() }
+        .onChange(of: viewModel.profile.heartbeatEnabled) {
+            viewModel.saveProfile()
+            viewModel.reconfigureHeartbeatIfConnected()
+        }
+        .onChange(of: viewModel.profile.heartbeatInterval) {
+            viewModel.saveProfile()
+            viewModel.reconfigureHeartbeatIfConnected()
+        }
+        .onChange(of: viewModel.profile.heartbeatTarget) {
+            viewModel.saveProfile()
+            viewModel.reconfigureHeartbeatIfConnected()
+        }
     }
 
     // MARK: Backend

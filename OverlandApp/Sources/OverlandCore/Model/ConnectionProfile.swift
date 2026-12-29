@@ -74,6 +74,10 @@ public struct ConnectionProfile: Identifiable, Codable, Equatable, Sendable {
     public var vpncScriptPath: String?
     public var privilegeMode: PrivilegeMode
     public var autoConnect: Bool
+    public var autoReconnect: Bool
+    public var heartbeatEnabled: Bool
+    public var heartbeatInterval: Int
+    public var heartbeatTarget: String
     /// Gateways learned from the portal config on a previous login, so the
     /// user can pick one before the next connection.
     public var knownGateways: [Gateway]
@@ -103,6 +107,10 @@ public struct ConnectionProfile: Identifiable, Codable, Equatable, Sendable {
         vpncScriptPath: String? = nil,
         privilegeMode: PrivilegeMode = .helper,
         autoConnect: Bool = false,
+        autoReconnect: Bool = false,
+        heartbeatEnabled: Bool = false,
+        heartbeatInterval: Int = 60,
+        heartbeatTarget: String = "",
         knownGateways: [Gateway] = []
     ) {
         self.id = id
@@ -129,6 +137,10 @@ public struct ConnectionProfile: Identifiable, Codable, Equatable, Sendable {
         self.vpncScriptPath = vpncScriptPath
         self.privilegeMode = privilegeMode
         self.autoConnect = autoConnect
+        self.autoReconnect = autoReconnect
+        self.heartbeatEnabled = heartbeatEnabled
+        self.heartbeatInterval = heartbeatInterval
+        self.heartbeatTarget = heartbeatTarget
         self.knownGateways = knownGateways
     }
 
@@ -138,7 +150,7 @@ public struct ConnectionProfile: Identifiable, Codable, Equatable, Sendable {
         case id, name, portal, selectedGatewayServer, username, authMethod, browserMode
         case certificatePath, sslKeyPath, disableIPv6, noDTLS, ignoreTLSErrors, fixOpenSSL
         case mtu, forceDPD, reconnectTimeout, enableHIP, rotateHIPValues, hipRotationIndex, customHIPScriptPath, asGateway
-        case vpncScriptPath, privilegeMode, autoConnect, knownGateways
+        case vpncScriptPath, privilegeMode, autoConnect, autoReconnect, heartbeatEnabled, heartbeatInterval, heartbeatTarget, knownGateways
     }
 
     public init(from decoder: Decoder) throws {
@@ -168,6 +180,10 @@ public struct ConnectionProfile: Identifiable, Codable, Equatable, Sendable {
         vpncScriptPath = try c.decodeIfPresent(String.self, forKey: .vpncScriptPath)
         privilegeMode = try c.decodeIfPresent(PrivilegeMode.self, forKey: .privilegeMode) ?? defaults.privilegeMode
         autoConnect = try c.decodeIfPresent(Bool.self, forKey: .autoConnect) ?? false
+        autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? false
+        heartbeatEnabled = try c.decodeIfPresent(Bool.self, forKey: .heartbeatEnabled) ?? false
+        heartbeatInterval = try c.decodeIfPresent(Int.self, forKey: .heartbeatInterval) ?? defaults.heartbeatInterval
+        heartbeatTarget = try c.decodeIfPresent(String.self, forKey: .heartbeatTarget) ?? ""
         knownGateways = try c.decodeIfPresent([Gateway].self, forKey: .knownGateways) ?? []
     }
 

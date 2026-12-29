@@ -7,13 +7,19 @@ final class VpnViewModelTests: XCTestCase {
     private func makeViewModel(
         bridge: BridgeServiceProtocol? = nil,
         storage: VpnViewModelStorage = .ephemeral(),
-        stats: InterfaceStatsReader = InterfaceStatsReader(readNetstat: { "" })
+        stats: InterfaceStatsReader = InterfaceStatsReader(readNetstat: { "" }),
+        heartbeatMonitor: HeartbeatMonitor = HeartbeatMonitor(),
+        reachability: any NetworkReachabilityMonitoring = AlwaysReachable(),
+        reconnectPolicy: ReconnectPolicy = .default
     ) -> VpnViewModel {
         VpnViewModel(
             bridge: bridge ?? MockBridgeService(stepDelayNanoseconds: 0),
             storage: storage,
             statsReader: stats,
-            mockBridge: MockBridgeService(stepDelayNanoseconds: 0)
+            mockBridge: MockBridgeService(stepDelayNanoseconds: 0),
+            heartbeatMonitor: heartbeatMonitor,
+            reachability: reachability,
+            reconnectPolicy: reconnectPolicy
         )
     }
 
@@ -232,6 +238,118 @@ final class VpnViewModelTests: XCTestCase {
         XCTAssertEqual(vm.profile.hipRotationIndex, 2)
     }
 
+    func testAutoReconnectTriggersAfterUnexpectedDropAndWaitsForReachability() async {
+        let bridge = ControllableBridge()
+        let reachability = ControllableReachability(reachable: false)
+        let vm = makeViewModel(
+            bridge: bridge,
+            reachability: reachability,
+            reconnectPolicy: ReconnectPolicy(maxAttempts: 2, backoffDelays: [0.02])
+        )
+        vm.profile.portal = "vpn.example.com"
+        vm.profile.autoReconnect = true
+
+        vm.connect()
+        let connected = await eventually { vm.state.isConnected }
+        XCTAssertTrue(connected)
+
+        // Simulate unexpected tunnel drop while network is offline.
+        await bridge.simulateDrop(message: "The VPN tunnel dropped (gpclient exit code 1)")
+        let waiting = await eventually { vm.isAutoReconnecting }
+        XCTAssertTrue(waiting)
+        let attemptsWhileOffline = await bridge.connectCount
+        XCTAssertEqual(attemptsWhileOffline, 1, "should wait until network is reachable")
+
+        // Network returns -> reconnect succeeds.
+        await reachability.setReachable(true)
+        let reconnected = await eventually { vm.state.isConnected && !vm.isAutoReconnecting }
+        XCTAssertTrue(reconnected, "state: \(vm.state)")
+        let finalAttempts = await bridge.connectCount
+        XCTAssertEqual(finalAttempts, 2)
+    }
+
+    func testAutoReconnectStopsImmediatelyWhenAuthFails() async {
+        let bridge = ControllableBridge()
+        let vm = makeViewModel(
+            bridge: bridge,
+            reconnectPolicy: ReconnectPolicy(maxAttempts: 3, backoffDelays: [0.02, 0.02, 0.02])
+        )
+        vm.profile.portal = "vpn.example.com"
+        vm.profile.autoReconnect = true
+
+        vm.connect()
+        let connected = await eventually { vm.state.isConnected }
+        XCTAssertTrue(connected)
+
+        // Next connect attempt fails authentication (e.g. browser SSO cancelled/failed).
+        await bridge.setNextConnectError(BridgeError.authFailed("Sign-in failed: browser cancelled"))
+        await bridge.simulateDrop(message: "The VPN tunnel dropped (gpclient exit code 1)")
+
+        let stopped = await eventually {
+            if case .failed = vm.state { return !vm.isAutoReconnecting }
+            return false
+        }
+        XCTAssertTrue(stopped, "state: \(vm.state), isAutoReconnecting: \(vm.isAutoReconnecting)")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let attempts = await bridge.connectCount
+        XCTAssertEqual(attempts, 2, "must not keep retrying after auth failure")
+    }
+
+    func testManualDisconnectDoesNotTriggerAutoReconnect() async {
+        let bridge = ControllableBridge()
+        let vm = makeViewModel(
+            bridge: bridge,
+            reconnectPolicy: ReconnectPolicy(maxAttempts: 3, backoffDelays: [0.02])
+        )
+        vm.profile.portal = "vpn.example.com"
+        vm.profile.autoReconnect = true
+
+        vm.connect()
+        let connected = await eventually { vm.state.isConnected }
+        XCTAssertTrue(connected)
+
+        vm.disconnect()
+        let disconnected = await eventually { vm.state.isDisconnected }
+        XCTAssertTrue(disconnected)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(vm.isAutoReconnecting)
+        let attempts = await bridge.connectCount
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testHeartbeatFailureTearsDownAndTriggersAutoReconnect() async {
+        let bridge = ControllableBridge()
+        let failFirstThree = ProbeCounter(failUntil: 3)
+        let monitor = HeartbeatMonitor(
+            probe: { _, _, _ in failFirstThree.probe() },
+            interfaceExists: { _ in true },
+            failureThreshold: 3,
+            probeTimeout: 1,
+            minInterval: 0.02
+        )
+        let vm = makeViewModel(
+            bridge: bridge,
+            heartbeatMonitor: monitor,
+            reconnectPolicy: ReconnectPolicy(maxAttempts: 2, backoffDelays: [0.02])
+        )
+        vm.profile.portal = "vpn.example.com"
+        vm.profile.autoReconnect = true
+        vm.profile.heartbeatEnabled = true
+        vm.profile.heartbeatInterval = 0
+
+        vm.connect()
+        let connected = await eventually { vm.state.isConnected }
+        XCTAssertTrue(connected)
+
+        // After 3 failed heartbeats, Overland tears down the dead tunnel and reconnects.
+        let reconnected = await eventually(timeout: 5) {
+            await bridge.connectCount >= 2 && vm.state.isConnected
+        }
+        XCTAssertTrue(reconnected, "state: \(vm.state)")
+        let disconnectCount = await bridge.disconnectCount
+        XCTAssertGreaterThanOrEqual(disconnectCount, 1)
+    }
+
     // MARK: helpers
 
     private final class Counters: @unchecked Sendable {
@@ -254,11 +372,108 @@ final class VpnViewModelTests: XCTestCase {
 
 /// Poll a condition on the main actor.
 @MainActor
-private func eventually(timeout: TimeInterval = 3, _ condition: @escaping @MainActor () -> Bool) async -> Bool {
+private func eventually(timeout: TimeInterval = 3, _ condition: @escaping @MainActor () async -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-        if condition() { return true }
+        if await condition() { return true }
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
-    return condition()
+    return await condition()
+}
+
+private struct AlwaysReachable: NetworkReachabilityMonitoring {
+    var isReachable: Bool { get async { true } }
+    func waitUntilReachable() async -> Bool { true }
+}
+
+private actor ControllableReachability: NetworkReachabilityMonitoring {
+    private var reachable: Bool
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
+
+    init(reachable: Bool) { self.reachable = reachable }
+
+    var isReachable: Bool { reachable }
+
+    func setReachable(_ value: Bool) {
+        reachable = value
+        if value {
+            let pending = waiters
+            waiters.removeAll()
+            for cont in pending { cont.resume(returning: true) }
+        }
+    }
+
+    func waitUntilReachable() async -> Bool {
+        if reachable { return true }
+        return await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+}
+
+private actor ControllableBridge: BridgeServiceProtocol {
+    private let bus = BridgeEventBus()
+    private(set) var currentState: VpnState = .disconnected
+    private(set) var connectCount = 0
+    private(set) var disconnectCount = 0
+    private var nextConnectError: Error?
+
+    func setNextConnectError(_ error: Error?) {
+        nextConnectError = error
+    }
+
+    func events() -> AsyncStream<BridgeEvent> {
+        let stream = bus.stream()
+        bus.send(.state(currentState))
+        return stream
+    }
+
+    func connect(profile: ConnectionProfile, password: String?) async throws {
+        connectCount += 1
+        currentState = .connecting(status: "Connecting…")
+        bus.send(.state(currentState))
+        if let err = nextConnectError {
+            nextConnectError = nil
+            currentState = .failed(message: err.localizedDescription)
+            bus.send(.state(currentState))
+            throw err
+        }
+        let details = ConnectedDetails(
+            portal: profile.portal,
+            gatewayName: "Test GW",
+            gatewayServer: "gw.example.com",
+            interfaceName: "utun9",
+            connectedAt: Date()
+        )
+        currentState = .connected(details)
+        bus.send(.state(currentState))
+    }
+
+    func disconnect() async throws {
+        disconnectCount += 1
+        currentState = .disconnected
+        bus.send(.state(.disconnected))
+    }
+
+    func simulateDrop(message: String) {
+        currentState = .failed(message: message)
+        bus.send(.state(currentState))
+    }
+
+    func discoverGateways(profile: ConnectionProfile, password: String?) async throws -> [Gateway] { [] }
+    func deliverAuthCallback(_ data: String) async throws {}
+    func adoptOrphanedSession() async -> Bool { false }
+}
+
+private final class ProbeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private let failUntil: Int
+    init(failUntil: Int) { self.failUntil = failUntil }
+    func probe() -> Bool {
+        lock.withLock {
+            count += 1
+            return count > failUntil
+        }
+    }
 }

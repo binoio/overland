@@ -12,6 +12,10 @@ final class ConnectionProfileTests: XCTestCase {
         XCTAssertFalse(profile.disableIPv6)
         XCTAssertEqual(profile.mtu, 0)
         XCTAssertTrue(profile.enableHIP)
+        XCTAssertFalse(profile.autoReconnect)
+        XCTAssertFalse(profile.heartbeatEnabled)
+        XCTAssertEqual(profile.heartbeatInterval, 60)
+        XCTAssertEqual(profile.heartbeatTarget, "")
         XCTAssertTrue(profile.knownGateways.isEmpty)
     }
 
@@ -36,6 +40,10 @@ final class ConnectionProfileTests: XCTestCase {
             vpncScriptPath: "/opt/vpnc-script",
             privilegeMode: .adminPrompt,
             autoConnect: true,
+            autoReconnect: true,
+            heartbeatEnabled: true,
+            heartbeatInterval: 45,
+            heartbeatTarget: "intranet.corp.com:443",
             knownGateways: [Gateway(name: "GW1", server: "gw1.corp.com", priority: 1)]
         )
         profile.fixOpenSSL = true
@@ -47,6 +55,10 @@ final class ConnectionProfileTests: XCTestCase {
         XCTAssertTrue(decoded.rotateHIPValues)
         XCTAssertEqual(decoded.hipRotationIndex, 7)
         XCTAssertEqual(decoded.customHIPScriptPath, "/tmp/my-hip.sh")
+        XCTAssertTrue(decoded.autoReconnect)
+        XCTAssertTrue(decoded.heartbeatEnabled)
+        XCTAssertEqual(decoded.heartbeatInterval, 45)
+        XCTAssertEqual(decoded.heartbeatTarget, "intranet.corp.com:443")
     }
 
     /// Profiles written by the first build of the app lack every key added
@@ -67,6 +79,10 @@ final class ConnectionProfileTests: XCTestCase {
         XCTAssertTrue(decoded.enableHIP)
         XCTAssertEqual(decoded.hipRotationIndex, 0)
         XCTAssertNil(decoded.customHIPScriptPath)
+        XCTAssertFalse(decoded.autoReconnect)
+        XCTAssertFalse(decoded.heartbeatEnabled)
+        XCTAssertEqual(decoded.heartbeatInterval, 60)
+        XCTAssertEqual(decoded.heartbeatTarget, "")
         XCTAssertTrue(decoded.knownGateways.isEmpty)
     }
 
