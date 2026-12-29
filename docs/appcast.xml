@@ -3,6 +3,27 @@
     <channel>
         <title>Overland</title>
         <item>
+            <title>1.1.0</title>
+            <pubDate>Mon, 28 Dec 2026 21:21:25 -0500</pubDate>
+            <sparkle:version>1.1.0</sparkle:version>
+            <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<h2>Overland 1.1.0</h2>
+<p>Adds automatic reconnect and keep-alive heartbeat settings in Settings &rsaquo; Network, and incorporates upstream OpenConnect and GlobalProtect-openconnect protocol, reliability, and security fixes.</p>
+<h3>Highlights</h3>
+<ul>
+  <li><strong>Auto-Reconnect on Dropped Connections:</strong> Opt-in setting under <strong>Settings &rsaquo; Network &rsaquo; Auto-Reconnect &amp; Keep-Alive</strong> detects unexpected tunnel exits, wake-from-sleep disconnects, and repeated heartbeat failures, waits for macOS network reachability (<code>NWPathMonitor</code>), and reconnects with bounded exponential backoff (<code>5s &rarr; 15s &rarr; 30s</code>). Reuses your configured sign-in method and stops immediately if authentication or authorization fails or is cancelled.</li>
+  <li><strong>Periodic Keep-Alive Heartbeat:</strong> Opt-in lightweight TCP probe (configurable interval, minimum 15s, and target host/port defaulting to the connected gateway) keeps active sessions alive across idle timeouts, monitors <code>utun</code> interface presence, pauses across system sleep/wake, and feeds liveness into auto-reconnect.</li>
+  <li><strong>AES-GCM ESP MTU &amp; Logout Timeout Fixes:</strong> Updated the bundled OpenConnect submodule (<code>yuezk/openconnect</code> <code>d5094312</code>) to fix HTTPS and SSH stalls on AES-GCM VPNs when MTU is set to Auto and bound GlobalProtect logout waits on unreachable gateways.</li>
+  <li><strong>Bundled JSON Parser &amp; Security Hardening:</strong> Built OpenConnect with its internal JSON parser (<code>--with-builtin-json</code>) and explicit GnuTLS selection, enforced requested-username isolation and transient-network preservation for cached cookies, and hardened Rust log redaction with literal <code>regex::escape</code> matching.</li>
+</ul>
+<h3>Requirements</h3>
+<p>macOS 14 or later. Run Overland from <code>/Applications</code> or <code>~/Applications</code> for seamless privileged helper registration.</p>
+]]></description>
+            <enclosure url="https://github.com/binoio/overland/releases/download/overland-v1.1.0/Overland-1.1.0.zip" length="15347443" type="application/octet-stream" sparkle:edSignature="topCdaFkauSNI8/MmoU45vmL6QplGtVE2T+To1SC5JHyZ7WSQv87efe6jRbWoxSnnpj+rEBCc56C3Nz2FGn1Bg=="/>
+        </item>
+        <item>
             <title>1.0.9</title>
             <pubDate>Sat, 21 Nov 2026 11:44:01 -0500</pubDate>
             <sparkle:version>1.0.9</sparkle:version>
@@ -43,26 +64,6 @@
 <p>macOS 14 or later. Run Overland from <code>/Applications</code> or <code>~/Applications</code> for seamless privileged helper registration.</p>
 ]]></description>
             <enclosure url="https://github.com/binoio/overland/releases/download/overland-v1.0.8/Overland-1.0.8.zip" length="15064542" type="application/octet-stream" sparkle:edSignature="KGO8rL9gtPB/ooj+IdT1d15vGzCdM/CC/QGxgZCi4dKCAANYxQKgkkEyPUxmubd9K3+qYsdRsiEq2OemsuLxDA=="/>
-        </item>
-        <item>
-            <title>1.0.7</title>
-            <pubDate>Sat, 21 Nov 2026 10:53:19 -0500</pubDate>
-            <sparkle:version>1.0.7</sparkle:version>
-            <sparkle:shortVersionString>1.0.7</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<h2>Overland 1.0.7</h2>
-<p>Automatic privileged helper updates after Sparkle installs, reconnect/disconnect route &amp; DNS preservation fixes, and main window navigation improvements.</p>
-<h3>Highlights</h3>
-<ul>
-  <li><strong>Automatic Privileged Helper Updates:</strong> Overland now detects stale privileged helper versions or XPC protocol mismatches on launch and during connect (such as after an in-place Sparkle update) and automatically re-registers the updated helper daemon without requiring manual uninstall/reinstall.</li>
-  <li><strong>Reconnect / Disconnect Network Fix:</strong> Fixed <code>vpnc-script</code> bugs where reconnecting overwrote the original default route and DNS backups with VPN addresses, and where missing <code>resolv.conf</code> backups skipped macOS <code>scutil</code>/<code>networksetup</code> teardown. Disconnect now preserves original backups, always cleans up macOS DNS/resolver state, and automatically triggers DHCP recovery if the default route is missing.</li>
-  <li><strong>Main Window Navigation Fix:</strong> Fixed <code>NavigationSplitView</code> sidebar selection so switching to Activity Logs (or Gateways) reliably switches back to the current Connection view, added a <strong>Connection</strong> back button in the toolbar when away from the Connection tab, and opened Activity Logs from failure cards in the dedicated Logs window.</li>
-</ul>
-<h3>Requirements</h3>
-<p>macOS 14 or later. Run Overland from <code>/Applications</code> or <code>~/Applications</code> for seamless privileged helper registration.</p>
-]]></description>
-            <enclosure url="https://github.com/binoio/overland/releases/download/overland-v1.0.7/Overland-1.0.7.zip" length="15059783" type="application/octet-stream" sparkle:edSignature="OZ4qCf6dkTeX5JKYckXYMQoZ+sxK3YSDpIEm6rtX8J/17avVUrn8iLvUGgLXoKqoNvGN7KKkbvhpgVkVu8ckDw=="/>
         </item>
     </channel>
 </rss>
